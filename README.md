@@ -91,7 +91,35 @@ Workers Builds 自動建立的 API Token 只有 `Workers Scripts`、`Workers KV 
 
 換句話說：**完全只用面板、一次 CLI 都不碰是做不到的**——Vectorize 索引的建立與 D1 遷移都缺少面板入口。面板可以負責「建置＋部署」，但前置資源與資料庫結構仍需要一次 CLI 或 REST API 呼叫。
 
-### 3. 連線 MCP 用戶端
+不想手動處理這些的話，直接用下一節的 GitHub Actions 流程：它會自動建立索引、套用遷移並部署，且不必在面板另設 Token。
+
+### 3. CI 與自動部署（GitHub Actions）
+
+倉庫內建兩個 workflow，**任何憑證都不會進入版本控制**——全部透過 `${{ secrets.* }}` 注入：
+
+| Workflow | 觸發 | 內容 |
+| --- | --- | --- |
+| `ci.yml` | PR、手動 | `pnpm install --frozen-lockfile` → `check` → `test` → `build:web` |
+| `deploy.yml` | push `main`、手動 | `gate`（檢查憑證）→ `verify`（同 CI）→ `deploy`（建索引、遷移、部署、健康檢查） |
+
+`gate` 只是確認憑證是否齊全。**未設定時只留一則 notice 並跳過部署，不會讓 `main` 每次提交都失敗**；`verify` 仍會照常跑完，main 的型別與測試防線不受影響。
+
+在 **Settings → Secrets and variables → Actions** 設定：
+
+| 名稱 | 類型 | 用途 |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Secret | 部署用 API Token |
+| `CLOUDFLARE_ACCOUNT_ID` | Secret 或 Variable | 帳號 ID |
+| `LOOMKEEP_KV_ID` | Secret 或 Variable | 第一步的 KV Namespace ID |
+| `LOOMKEEP_D1_ID` | Secret 或 Variable | 第一步的 D1 Database ID |
+| `MCP_AUTH_SECRET` | Secret（選用） | 若設定，部署後自動同步為 Worker secret |
+| `CLOUDFLARE_WORKERS_SUBDOMAIN` | Secret 或 Variable（選用） | 用於部署後 `/health` 檢查；未設定則跳過 |
+
+API Token 需要的權限：`Workers Scripts:Edit`、`Workers KV Storage:Edit`、`D1:Edit`、`Vectorize:Edit`（workflow 會用 REST API 自動建立向量索引，因為面板沒有建立入口）。KV 權限是給部署時驗證綁定用；Token 請只授予這個帳號，不要使用 Global API Key。
+
+不要用 `wrangler login` 產生的憑證，也不要把 token 寫進 `wrangler.jsonc`、`.dev.vars` 或任何被提交的檔案。`wrangler.deploy.jsonc` 由 `scripts/predeploy-check.mjs` 在 CI 執行時即時產生，已在 `.gitignore` 內。
+
+### 4. 連線 MCP 用戶端
 
 部署完成後，在支援 Streamable HTTP MCP 和 OAuth 的用戶端中新增：
 

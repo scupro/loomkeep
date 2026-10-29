@@ -1,0 +1,132 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  # 先確認憑證齊全，缺少時只留一則提示，不讓 main 上的每次提交都紅燈。
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+      has_secret: ${{ steps.check.outputs.has_secret }}
+    steps:
+      - id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          KV_ID: ${{ secrets.LOOMKEEP_KV_ID || vars.LOOMKEEP_KV_ID }}
+          D1_ID: ${{ secrets.LOOMKEEP_D1_ID || vars.LOOMKEEP_D1_ID }}
+          MCP_SECRET: ${{ secrets.MCP_AUTH_SECRET }}
+        run: |
+          set -eu
+          missing=""
+          [ -n "$CF_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$CF_ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          [ -n "$KV_ID" ] || missing="$missing LOOMKEEP_KV_ID"
+          [ -n "$D1_ID" ] || missing="$missing LOOMKEEP_D1_ID"
+          if [ -n "$missing" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=略過部署::尚未設定:$missing（見 README「CI 與自動部署」）"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$MCP_SECRET" ]; then
+            echo "has_secret=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_secret=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: 安裝依賴
+        run: pnpm install --frozen-lockfile
+
+      - name: 型別檢查
+        run: pnpm check
+
+      - name: 單元測試
+        run: pnpm test
+
+      - name: 前端建置
+        run: pnpm build:web
+
+  deploy:
+    needs: [gate, verify]
+    if: needs.gate.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      LOOMKEEP_KV_ID: ${{ secrets.LOOMKEEP_KV_ID || vars.LOOMKEEP_KV_ID }}
+      LOOMKEEP_D1_ID: ${{ secrets.LOOMKEEP_D1_ID || vars.LOOMKEEP_D1_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: 安裝依賴
+        run: pnpm install --frozen-lockfile
+
+      - name: 確保 Vectorize 索引存在
+        run: node scripts/ensure-vectorize.mjs
+
+      - name: 建置、套用遷移並部署
+        run: pnpm deploy
+
+      - name: 同步 MCP_AUTH_SECRET 到 Worker
+        if: needs.gate.outputs.has_secret == 'true'
+        env:
+          MCP_AUTH_SECRET: ${{ secrets.MCP_AUTH_SECRET }}
+        run: printf '%s' "$MCP_AUTH_SECRET" | pnpm exec wrangler secret put MCP_AUTH_SECRET --config wrangler.deploy.jsonc
+
+      - name: 健康檢查
+        env:
+          WORKERS_SUBDOMAIN: ${{ secrets.CLOUDFLARE_WORKERS_SUBDOMAIN || vars.CLOUDFLARE_WORKERS_SUBDOMAIN }}
+        run: |
+          set -eu
+          if [ -z "$WORKERS_SUBDOMAIN" ]; then
+            echo "::notice title=略過健康檢查::未設定 CLOUDFLARE_WORKERS_SUBDOMAIN"
+            exit 0
+          fi
+          name=$(node -e "console.log(JSON.parse(require('node:fs').readFileSync('wrangler.jsonc','utf8')).name)")
+          url="https://${name}.${WORKERS_SUBDOMAIN}.workers.dev/health"
+          for i in 1 2 3 4 5 6; do
+            if body=$(curl -fsS -m 10 "$url"); then
+              echo "$body"
+              exit 0
+            fi
+            echo "第 $i 次檢查失敗，10 秒後重試：$url"
+            sleep 10
+          done
+          echo "健康檢查失敗：$url"
+          exit 1
