@@ -1,0 +1,23 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env*
+!.dev.vars.example
+*.pem
+*.key
+.netrc
+.npmrc
+*.log
+coverage/
+wrangler.deploy.jsonc
+
+# Local-only research, benchmarks and temporary development notes.
+# Keep persistent technical decisions/checkpoints in Loomkeep instead.
+/notes/
+/scratch/
+/bench/
+/tmp/
+/docs/_local/
+/web/.tanstack/
+/web/public/cap-wasm/

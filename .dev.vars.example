@@ -1,0 +1,4 @@
+# Generate a strong value using node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+MCP_AUTH_SECRET=replace-with-a-random-secret
+# The same MCP_AUTH_SECRET is used to approve MCP OAuth clients and log into the Web API.
+# Server-side HMAC derives only internal signing/session keys; no second login password is needed.
